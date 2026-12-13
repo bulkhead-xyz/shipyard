@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure local Codex rollouts in a fixed UTC window without emitting transcript text."""
+"""Measure local agent activity in a fixed UTC window without emitting transcript text."""
 
 import argparse
 from collections import Counter, defaultdict
@@ -47,8 +47,8 @@ def distribution(values):
             "p90": round(values[round((len(values) - 1) * .9)], 2)}
 
 
-def candidate_files(codex_home, start, end):
-    for directory in (codex_home / "sessions", codex_home / "archived_sessions"):
+def candidate_files(log_root, start, end):
+    for directory in (log_root / "sessions", log_root / "archived_sessions"):
         if not directory.is_dir():
             continue
         for path in directory.rglob("rollout-*.jsonl*"):
@@ -129,14 +129,14 @@ def output_size(value):
     return 0
 
 
-def analyze(codex_home, metric_root, start, end, index_path=None):
+def analyze(log_root, metric_root, start, end, index_path=None):
     start_s, end_s = start.timestamp(), end.timestamp()
     index = load_index(index_path)
     responses, tasks, failures, starts, aborts, calls, outputs, compactions = {}, {}, {}, {}, {}, {}, {}, {}
     turn_times, turn_owners, turn_conversations = {}, {}, {}
     file_count = compressed_count = files_with_events = malformed = indexed_skips = scanned_files = 0
     event_counts = Counter()
-    for path, session in sorted(candidate_files(codex_home, start, end)):
+    for path, session in sorted(candidate_files(log_root, start, end)):
         file_count += 1
         compressed_count += path.suffix == ".zst"
         index_key = str(path.resolve())
@@ -355,7 +355,7 @@ def analyze(codex_home, metric_root, start, end, index_path=None):
 
     hook = Counter()
     hook_sessions = set()
-    for path in metric_root.glob("*/metrics.jsonl") if metric_root.is_dir() else ():
+    for path in metric_root.glob("*/metrics.jsonl") if metric_root and metric_root.is_dir() else ():
         with path.open(encoding="utf-8", errors="replace") as stream:
             for line in stream:
                 try:
@@ -413,18 +413,115 @@ def analyze(codex_home, metric_root, start, end, index_path=None):
     }
 
 
+def message_rows(path, skipped):
+    """Read recorded activity, including work later rewound in the conversation."""
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        lines = [stream.read()] if path.suffix == ".json" else stream
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                skipped["invalid_json"] += 1
+                continue
+            if not isinstance(row, dict):
+                skipped["unsupported_rows"] += 1
+                continue
+            if "$patch" in row or "$rewindTo" in row or "$set" in row:
+                skipped["history_updates_ignored"] += 1
+                continue
+            if isinstance(row.get("messages"), list):
+                yield from row["messages"]
+            else:
+                yield row
+
+
+def analyze_messages(root, start, end):
+    """Count recorded responses and calls without inferring turn outcomes."""
+    paths = [root] if root.is_file() else root.rglob("*.json*")
+    responses, calls, sessions = {}, {}, set()
+    skipped = Counter()
+    files = 0
+    for path in paths:
+        if path.suffix not in (".json", ".jsonl") or not path.is_file() or path.is_symlink():
+            continue
+        files += 1
+        for row in message_rows(path, skipped):
+            if not isinstance(row, dict):
+                skipped["unsupported_rows"] += 1
+                continue
+            kind = row.get("type") or row.get("role")
+            if kind not in ("assistant", "gemini"):
+                if kind != "user":
+                    skipped["other_rows"] += 1
+                continue
+            try:
+                at = parse_time(row.get("timestamp"))
+            except (argparse.ArgumentTypeError, TypeError):
+                skipped["invalid_timestamps"] += 1
+                continue
+            if not start <= at < end:
+                continue
+            msg = row.get("message", row)
+            if not isinstance(msg, dict):
+                skipped["unsupported_rows"] += 1
+                continue
+            rid = msg.get("id") or row.get("uuid")
+            if not isinstance(rid, str) or not rid:
+                skipped["missing_response_ids"] += 1
+                continue
+            sessions.add(str(row.get("sessionId") or path))
+            if kind == "gemini":
+                usage = row.get("tokens")
+                fields = {"input": "input_tokens", "cached": "cached_input_tokens",
+                          "output": "output_tokens", "thoughts": "reasoning_output_tokens",
+                          "total": "total_tokens"}
+                blocks = row.get("toolCalls")
+            else:
+                usage = msg.get("usage")
+                # Preserve native cache semantics. Some APIs exclude cache reads from input.
+                fields = {k: k for k in TOKEN_FIELDS + ("cache_read_input_tokens",
+                                                        "cache_creation_input_tokens")}
+                blocks = msg.get("content")
+            # A single response may be split across several tool or text blocks.
+            counts = responses.setdefault(rid, {})
+            if isinstance(usage, dict):
+                for key, label in fields.items():
+                    value = usage.get(key)
+                    if valid_token_count(value):
+                        counts[label] = max(counts.get(label, 0), value)
+            for block in blocks if isinstance(blocks, list) else ():
+                if not isinstance(block, dict) or (kind == "assistant" and block.get("type") != "tool_use"):
+                    continue
+                cid = block.get("id")
+                if isinstance(cid, str) and cid:
+                    calls[cid] = str(block.get("name") or "unknown")
+                else:
+                    skipped["missing_call_ids"] += 1
+
+    totals = Counter()
+    for counts in responses.values():
+        totals.update(counts)
+    return {
+        "window_utc": {"since_inclusive": start.isoformat(), "until_exclusive": end.isoformat()},
+        "coverage": {"files_scanned": files, "session_or_file_count": len(sessions),
+                     "responses_with_usage": sum(bool(c) for c in responses.values()), **skipped},
+        "tokens": {"unique_responses": len(responses), **totals},
+        "tools": {"unique_calls": len(calls), "calls_by_name": dict(Counter(calls.values()))},
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--codex-home", type=Path,
-                        default=Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")))
-    parser.add_argument("--metric-root", type=Path,
-                        default=Path("/tmp/codex-agent-work/runtime-output-shaping"))
+    parser.add_argument("--log-root", type=Path, required=True,
+                        help="dedicated session directory or single message file")
+    parser.add_argument("--format", choices=("messages", "rollouts"), required=True)
+    parser.add_argument("--metric-root", type=Path, help="optional rollout hook metrics directory")
     parser.add_argument("--days", type=float, default=7)
     parser.add_argument("--since", type=parse_time)
     parser.add_argument("--until", type=parse_time)
     parser.add_argument("--output", type=Path, help="save full aggregate JSON to this path")
     parser.add_argument("--index", type=Path,
-                        default=Path(tempfile.gettempdir()) / "codex-agent-work" / "optimize-agent-harness" / "rollout-index.json",
+                        default=None,
                         help="private per-file freshness index; use --no-index for a full scan")
     parser.add_argument("--no-index", action="store_true", help="scan every eligible rollout")
     args = parser.parse_args(argv)
@@ -432,12 +529,23 @@ def main(argv=None):
     start = args.since or end - timedelta(days=args.days)
     if args.days <= 0 or start >= end:
         parser.error("use a positive --days and an increasing time window")
-    result = analyze(args.codex_home, args.metric_root, start, end,
-                     index_path=None if args.no_index else args.index)
+    if not args.log_root.exists():
+        parser.error("log source does not exist")
+    if args.format == "messages":
+        if args.metric_root or args.index:
+            parser.error("hook metrics and indexing apply only to rollouts")
+        result = analyze_messages(args.log_root, start, end)
+        if not result["tokens"]["unique_responses"]:
+            parser.error("no supported assistant messages in the window; check format and timestamps")
+    else:
+        result = analyze(args.log_root, args.metric_root, start, end,
+                         index_path=None if args.no_index else args.index)
+        if not result["coverage"]["files_with_window_events"]:
+            parser.error("no rollout events in the window; check log root and timestamps")
     if args.output:
         args.output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         args.output.write_text(json.dumps(result, indent=2) + "\n")
-        print(json.dumps({key: result[key] for key in ("window_utc", "coverage", "tokens", "latency_seconds", "context")}))
+        print(json.dumps({key: result[key] for key in ("window_utc", "coverage", "tokens", "latency_seconds", "context") if key in result}))
     else:
         print(json.dumps(result, indent=2))
     return 0

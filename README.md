@@ -14,10 +14,16 @@ npx skills add bulkhead-xyz/shipyard --skill optimize-agent-harness
 
 For manual installation, copy the entire [skill folder](skills/optimize-agent-harness) into your agent’s skills directory.
 
-### Try a read-only audit in Codex
+### Try a read-only audit
+
+Ask your agent to run the skill in plain language.
 
 ```text
-$optimize-agent-harness Audit the last seven days. Rank the top three bottlenecks by impact, show the evidence, and suggest one test for each. Leave the harness unchanged.
+Use optimize-agent-harness to audit this project's last seven days. Rank up to three bottlenecks by impact, show the evidence, and suggest one test for each. Leave the harness unchanged.
 ```
 
-The [analyzer](skills/optimize-agent-harness/scripts/analyze_runs.py) reads local Codex history under `$CODEX_HOME` (default `~/.codex`). It requires Python 3 and, for compressed logs, `zstd`. Other runners require separate log inspection. Review reports before sharing them as they can include thread IDs and tool names.
+### Log support
+
+The [Python 3 analyzer](skills/optimize-agent-harness/scripts/analyze_runs.py) measures recorded token usage and tool calls in Claude Code and Gemini CLI message logs. It also handles timestamped rollout logs (`zstd` required for compressed files).
+
+For other agents, the skill uses native history or an export. Available metrics depend on what the runner records. Keep raw logs private and review reports for identifiers before sharing.
