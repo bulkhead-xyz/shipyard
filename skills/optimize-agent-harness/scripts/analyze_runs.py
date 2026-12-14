@@ -504,6 +504,7 @@ def analyze_messages(root, start, end):
     return {
         "window_utc": {"since_inclusive": start.isoformat(), "until_exclusive": end.isoformat()},
         "coverage": {"files_scanned": files, "session_or_file_count": len(sessions),
+                     "tool_call_window": "Calls use the parent response timestamp, regardless of call time.",
                      "responses_with_usage": sum(bool(c) for c in responses.values()), **skipped},
         "tokens": {"unique_responses": len(responses), **totals},
         "tools": {"unique_calls": len(calls), "calls_by_name": dict(Counter(calls.values()))},
@@ -536,7 +537,8 @@ def main(argv=None):
             parser.error("hook metrics and indexing apply only to rollouts")
         result = analyze_messages(args.log_root, start, end)
         if not result["tokens"]["unique_responses"]:
-            parser.error("no supported assistant messages in the window; check format and timestamps")
+            parser.error("no supported assistant messages in the window; "
+                         "tool calls use the parent response timestamp")
     else:
         result = analyze(args.log_root, args.metric_root, start, end,
                          index_path=None if args.no_index else args.index)
